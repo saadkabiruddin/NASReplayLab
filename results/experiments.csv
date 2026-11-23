@@ -1,0 +1,10 @@
+test_id,objective,security_state,target_msg,delivered,integrity_verified,handler_invoked,state_changed,accepted_or_rejected,outcome,evidence_path
+B0-baseline,Normal attach baseline (pre-instrumentation),full attach,none,yes,yes,yes,yes,accepted,PASS attach IP 172.16.0.2,logs/B0-baseline
+T0-control,Normal-message control with instrumentation,full attach,none,yes,yes (Attach Accept and EMM Information),yes,yes,accepted,PASS normal attach; one EMM Information processed,logs/T0-control
+B1-fresh,Repeatable attach (no stored context),fresh,none,yes,yes,yes,yes,accepted,PASS full re-authentication (have_ctxt=0 -> Auth Request),logs/B1-fresh
+B1-reuse,Repeatable attach (stored .ctxt reloaded),reuse,none,yes,yes,yes,yes,accepted,PASS UE reused persisted context (GUTI attach); restarted MME still re-challenged,logs/B1-reuse
+B3-teardown,Clean session teardown,registered->null,none,n/a,n/a,n/a,yes,n/a,PASS Detach Request observed; UE entered EMM NULL; clean exit of all processes unverified,logs/T0-control
+T1-plaintext-replay,Replay pre-security plaintext Authentication Request,pre-security,0x52 AuthReq (sec_hdr 0x00),yes(x2),n/a(no integrity pre-security),yes(x2),two Authentication Responses sent,accepted,Frames 4 and 6 held identical plaintext Authentication Requests; responses in frames 5 and 7,logs/T1-plaintext-replay
+T2-protected-replay,Replay integrity-protected EMM Information in same context,post-security,0x61 EMMInfo (sec_hdr 0x02),yes(x2),yes(x2),yes(x2),NAS receive COUNT 3 to 2 at integrity gate; no EMM state transition observed,accepted,Identical 51-byte encoded NAS payloads in S1AP frames 12 and 13; both copies present in UE NAS capture and processed,logs/T2-protected-replay
+T3a-capture,Capture session-A EMM Information exact bytes,post-security,0x61 EMMInfo,n/a,n/a,n/a,n/a,n/a,PASS captured 51 bytes sha256 da5cc861...,logs/T3a-capture
+T3b-inject,Inject session-A EMM Information into fresh session B,post-security(new ctx),0x61 EMMInfo (foreign),yes,no,no,no,rejected,Session B frame 13 matched session A frame 12; UE logged integrity failure and dropped before handler dispatch,logs/T3b-inject

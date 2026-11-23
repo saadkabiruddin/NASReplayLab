@@ -1,0 +1,6 @@
+test_id,objective,initial_conditions,procedure,expected,actual,result,evidence_path
+B0-baseline,Normal LTE attach over ZeroMQ,no stored NAS context,EPC->ENB->UE then observe,full attach to IP,"attach OK, IP 172.16.0.2, AuthReq/SMC/AttachAccept/EMMInfo seen",PASS,logs/B0-baseline
+B1-fresh,Repeatable attach without stored context,NRL_FRESH=1 (no context loaded),restart UE and re-attach,fresh auth + new keys,"have_ctxt=0 at start; Auth Request; full re-authentication",PASS,logs/B1-fresh
+B1-reuse,Repeatable attach reusing stored context,NRL_FRESH=0 (.ctxt kept),restart UE and re-attach,UE reuses persisted context,"have_ctxt=1 at start; Read GUTI from file; GUTI attach; restarted MME still re-challenged",PASS,logs/B1-reuse
+B2-msgproc,Normal downlink NAS processing,attached,observe a DL NAS message end-to-end,delivered->integrity->handler,"EMM Information: delivered, integrity_ok, handler invoked, no EMM registration change observed",PASS,logs/T0-control
+B3-teardown,Clean session teardown,registered,SIGTERM UE then ENB then EPC,detach + clean exit,"Detach Request in S1AP; EMM NULL in UE log; clean exit of all processes unverified",PARTIAL,logs/T0-control

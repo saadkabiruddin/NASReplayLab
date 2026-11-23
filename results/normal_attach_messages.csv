@@ -1,0 +1,14 @@
+frame,time_seconds,direction,message,message_type
+11,32.845837000,UL,Attach request,0x41
+11,32.845837000,UL,PDN connectivity request,0xd0
+12,32.846003000,DL,Identity request,0x55
+13,32.865258000,UL,Identity response,0x56
+14,32.865367000,DL,Authentication request,0x52
+15,32.886978000,UL,Authentication response,0x53
+16,32.887092000,DL,Security mode command,0x5d
+17,32.907693000,UL,Security mode complete,0x5e
+18,32.907975000,DL,Attach accept,0x42
+18,32.907975000,DL,Activate default EPS bearer context request,0xc1
+21,33.154531000,UL,Attach complete,0x43
+21,33.154531000,UL,Activate default EPS bearer context accept,0xc2
+22,33.154726000,DL,EMM information,0x61

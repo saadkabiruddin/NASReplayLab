@@ -1,0 +1,23 @@
+# Secret material — stock srsUE writes K_ASME into .ctxt; never commit it.
+.ctxt
+*.ctxt
+
+# Generated binary artifacts (regenerate from configs + scripts; verify via
+# the SHA-256 recorded in each run's metadata.txt).
+*.pcap
+*.bin
+
+# Local subscriber data and experiment artifacts.
+user_db.csv
+/captures/
+/logs/
+*.pcapng
+
+# Private configuration and evidence copies.
+*.conf.local
+*.conf.snapshot
+*.console
+*.log
+*.log.redacted
+ctxt.after.redacted
+__pycache__/

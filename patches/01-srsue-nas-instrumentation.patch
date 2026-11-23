@@ -1,0 +1,83 @@
+diff --git a/srsue/src/stack/upper/nas.cc b/srsue/src/stack/upper/nas.cc
+index 5a51feb57..5d6da0420 100644
+--- a/srsue/src/stack/upper/nas.cc
++++ b/srsue/src/stack/upper/nas.cc
+@@ -472,10 +472,28 @@ void nas::write_pdu(uint32_t lcid, unique_byte_buffer_t pdu)
+   uint8 msg_type     = 0;
+   uint8 sec_hdr_type = 0;
+ 
++  // --- NASReplayLab instrumentation (observability only; no behaviour change) ---
++  // A structured, test-tagged record is emitted for every downlink NAS PDU so that
++  // "delivered", "integrity verified", and "dropped" are distinguishable in the log.
++  // NRL_TESTID is an optional environment tag; nothing here alters acceptance logic.
++  const char* nrl_testid         = getenv("NRL_TESTID");
++  const char* nrl_tag            = nrl_testid ? nrl_testid : "-";
++  const uint32_t nrl_rx_count_in = ctxt_base.rx_count;
++  // ------------------------------------------------------------------------------
++
+   logger.info(pdu->msg, pdu->N_bytes, "DL %s PDU", rrc->get_rb_name(lcid));
+ 
+   // Parse the message security header
+   liblte_mme_parse_msg_sec_header((LIBLTE_BYTE_MSG_STRUCT*)pdu.get(), &pd, &sec_hdr_type);
++
++  logger.info("NRL-RX test=%s dir=DL event=delivered rb=%s sec_hdr=0x%02x have_ctxt=%d rx_count_in=%d bytes=%d",
++              nrl_tag,
++              rrc->get_rb_name(lcid),
++              sec_hdr_type,
++              have_ctxt ? 1 : 0,
++              nrl_rx_count_in,
++              pdu->N_bytes);
++
+   switch (sec_hdr_type) {
+     case LIBLTE_MME_SECURITY_HDR_TYPE_PLAIN_NAS:
+     case LIBLTE_MME_SECURITY_HDR_TYPE_INTEGRITY_WITH_NEW_EPS_SECURITY_CONTEXT:
+@@ -484,15 +502,25 @@ void nas::write_pdu(uint32_t lcid, unique_byte_buffer_t pdu)
+     case LIBLTE_MME_SECURITY_HDR_TYPE_INTEGRITY:
+     case LIBLTE_MME_SECURITY_HDR_TYPE_INTEGRITY_AND_CIPHERED:
+       if ((integrity_check(pdu.get()))) {
++        logger.info("NRL-RX test=%s dir=DL event=integrity_ok sec_hdr=0x%02x rx_count_in=%d rx_count_out=%d",
++                    nrl_tag,
++                    sec_hdr_type,
++                    nrl_rx_count_in,
++                    ctxt_base.rx_count);
+         if (sec_hdr_type == LIBLTE_MME_SECURITY_HDR_TYPE_INTEGRITY_AND_CIPHERED) {
+           cipher_decrypt(pdu.get());
+         }
+         break;
+       } else {
++        logger.info("NRL-RX test=%s dir=DL event=dropped reason=integrity_fail sec_hdr=0x%02x rx_count_in=%d",
++                    nrl_tag,
++                    sec_hdr_type,
++                    nrl_rx_count_in);
+         logger.error("Not handling NAS message with integrity check error");
+         return;
+       }
+     default:
++      logger.info("NRL-RX test=%s dir=DL event=dropped reason=bad_sec_hdr sec_hdr=0x%02x", nrl_tag, sec_hdr_type);
+       logger.error("Not handling NAS message with SEC_HDR_TYPE=%02X", sec_hdr_type);
+       return;
+   }
+@@ -504,6 +532,12 @@ void nas::write_pdu(uint32_t lcid, unique_byte_buffer_t pdu)
+ 
+   // Parse the message header
+   liblte_mme_parse_msg_header((LIBLTE_BYTE_MSG_STRUCT*)pdu.get(), &pd, &msg_type);
++  logger.info("NRL-RX test=%s dir=DL event=parsed msg_type=0x%02x sec_hdr=0x%02x have_ctxt=%d rx_count=%d",
++              nrl_tag,
++              msg_type,
++              sec_hdr_type,
++              have_ctxt ? 1 : 0,
++              ctxt_base.rx_count);
+   logger.info(pdu->msg, pdu->N_bytes, "DL %s Decrypted PDU", rrc->get_rb_name(lcid));
+ 
+   // drop messages if integrity protection isn't applied (see TS 24.301 Sec. 4.4.4.2)
+@@ -518,6 +552,10 @@ void nas::write_pdu(uint32_t lcid, unique_byte_buffer_t pdu)
+       case LIBLTE_MME_MSG_TYPE_SERVICE_REJECT:
+         break;
+       default:
++        logger.info("NRL-RX test=%s dir=DL event=dropped reason=plaintext_not_allowed msg_type=0x%02x sec_hdr=0x%02x",
++                    nrl_tag,
++                    msg_type,
++                    sec_hdr_type);
+         logger.error("Not handling NAS message MSG_TYPE=%02X with SEC_HDR_TYPE=%02X without integrity protection!",
+                      msg_type,
+                      sec_hdr_type);

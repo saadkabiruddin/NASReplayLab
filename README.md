@@ -37,9 +37,10 @@ S1AP captures. Raw captures and logs stay private.
 
 ## Verified normal attach
 
-The figure shows the logical signaling through the eNodeB. Times are relative
-to the first frame of the original capture. Several frames contain both an
-EMM message and an embedded ESM message.
+The figure shows the logical signaling through the eNodeB. The left column is
+the time in milliseconds from the Attach Request and the right column is the
+S1AP frame number. Messages that share a frame are an EMM message with an
+embedded ESM message.
 
 ![Normal LTE NAS attach sequence](results/normal_attach_sequence.png)
 

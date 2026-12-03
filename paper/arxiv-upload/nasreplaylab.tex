@@ -1,0 +1,508 @@
+\documentclass[10pt,twocolumn]{article}
+\usepackage[margin=0.75in,columnsep=0.25in]{geometry}
+\usepackage{mathptmx}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{makecell}
+\usepackage{xcolor}
+\usepackage{amssymb}
+\usepackage[hidelinks]{hyperref}
+
+% arXiv upload copy: the figure sits next to this file.
+% Source of the figure: results/normal_attach_sequence.png in
+% https://github.com/saadkabiruddin/NASReplayLab
+\newcommand{\res}{.}
+
+\title{\textbf{NASReplayLab: An Experimental Analysis of Downlink NAS Replay Protection in the srsRAN 4G UE}}
+\author{Saad Kabir Uddin\\ \normalsize Independent Researcher\\ \normalsize Dhaka, Bangladesh
+\and Raihan Islam Arnob\\ \normalsize Dept. of Computer Science, Univ. of Lynchburg\\ \normalsize Lynchburg, VA, USA}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Once NAS security is active, LTE signalling between a device (UE) and the
+Mobility Management Entity (MME) is integrity protected, and the receiver
+should accept each NAS COUNT value only once. We tested whether srsUE, the UE
+in the open-source srsRAN~4G stack, enforces this for downlink messages. We
+ran srsUE, srsENB and srsEPC over ZeroMQ loopback on one host, added logging
+to the UE's NAS receive path that records delivery, integrity verification,
+dispatch and drops, and modified the EPC to resend recorded NAS messages. We
+compared four cases: a normal attach, a repeated plaintext Authentication
+Request before security, a repeated integrity-protected EMM Information in
+the same session, and an EMM Information from one session sent into another.
+The UE rejected the message from the other session but accepted the repeated
+protected message: both copies passed the integrity check, the handler ran
+twice, and the stored receive COUNT went from 3 back to 2. The cause is in
+\texttt{nas\_base::integrity\_check}, which builds the COUNT from the received
+sequence number and stores it after any MAC match without checking that it
+is newer than COUNT values already accepted. The same root cause was
+reported for srsUE's 5G NAS in a public srsRAN issue; because the 4G and 5G
+NAS classes share this function, our results independently confirm it on
+the 4G EPS path, with packet-level evidence and a cross-context control.
+Source inspection shows the same code on the current master branch. Each
+case was run once with null ciphering, and EMM Information does not change
+registration state.
+\end{abstract}
+
+\section{Introduction}
+Several studies have found security flaws in LTE signalling by testing
+implementations against the specification~\cite{hussain2018,shaik2016,
+kim2019,park2022}. The NAS layer matters here because it authenticates the
+subscriber, sets up the security context and controls registration. Once that
+context exists, 3GPP requires NAS messages to be integrity protected and
+replay protected~\cite{ts24301,ts33401}. TS~24.301 \S4.4.3.2 states that,
+for a given EPS security context, a NAS COUNT value shall be accepted at most
+once, and only if integrity verifies~\cite{ts24301}.
+
+Open-source stacks such as srsRAN~4G~\cite{gomez2016} let us check this
+directly in the code and in logs. They are also widely used in research and
+teaching, so a flaw in them can affect experiments built on top of them.
+
+We test the replay requirement on srsUE. To tell what happened to a repeated
+message, we keep four questions apart: did the network carry the same bytes,
+did the UE receive and verify them, did a handler run, and did the UE's EMM
+state change. Our contributions are:
+\begin{itemize}
+  \item a software-only testbed (srsEPC, srsENB and srsUE over ZeroMQ
+        loopback inside a rootless user and network namespace) with a runner
+        that archives configuration, logs, captures and SHA-256 hashes for
+        each run;
+  \item logging in the srsUE NAS receive path that records delivery,
+        integrity success, parsing and each drop reason, without changing
+        which messages are accepted;
+  \item an analysis script that decodes EMM and ESM messages from S1AP
+        captures, including srsRAN's DLT~150 captures;
+  \item a four-case experiment in which a repeated integrity-protected EMM
+        Information was accepted and processed twice within one security
+        context, while the same bytes were rejected in a different context;
+  \item an independent confirmation, on the 4G EPS path, of a replay flaw
+        in \texttt{nas\_base::integrity\_check} that was reported publicly
+        for srsUE's 5G NAS~\cite{srsissue1580}, with a code trace showing
+        that both stacks share the function and that it is unchanged, by
+        source inspection, on the current master branch.
+\end{itemize}
+The limits of these results are listed in Section~\ref{sec:limits}.
+
+\section{Background}
+\paragraph{NAS security.} During attach the MME authenticates the UE with an
+Authentication Request carrying RAND and AUTN, and then activates a NAS
+security context with a Security Mode Command~\cite{ts24301}. Afterwards each
+NAS message has a security header that indicates integrity protection, with
+or without ciphering, a 32-bit MAC and an 8-bit sequence number. The sequence
+number is the low byte of a 24-bit NAS COUNT that each side maintains per
+direction; the receiver reconstructs the full COUNT from its local state and
+the received sequence number, and the COUNT is an input to the integrity
+algorithm~\cite{ts33401}. A correct MAC shows that a message was made with
+the current key, not that it is new. Replay protection therefore depends on
+the receiver refusing COUNT values it has already accepted.
+
+\paragraph{Signalling path.} The MME carries downlink NAS in S1AP over SCTP to
+the eNodeB, which places the NAS payload in an RRC message to the UE. Attach
+Accept can instead arrive inside the S1AP Initial Context Setup. Uplink NAS
+follows the reverse path.
+
+
+\section{Testbed and Threat Model}
+\paragraph{Stack.} We use srsRAN~4G at base commit
+\texttt{cc8f48a7}~\cite{gomez2016,srspinned} built with ZeroMQ support. srsEPC provides
+the MME, HSS and S/P-GW; srsENB runs a 50-PRB cell; srsUE uses a soft USIM
+with Milenage and synthetic subscriber credentials. ZeroMQ carries baseband
+samples between UE and eNodeB over loopback (Fig.~\ref{fig:arch}); the eNodeB
+relays NAS between S1AP and RRC. The MME is configured with EIA1 integrity and
+EEA0 (null) ciphering. Table~\ref{tab:config} lists the settings that matter
+for the experiments; the full configuration files are in the repository.
+
+\begin{table}[t]
+\centering\small
+\caption{Testbed configuration.}
+\label{tab:config}
+\footnotesize
+\begin{tabular}{ll}
+\toprule
+Item & Setting \\
+\midrule
+srsRAN 4G & commit \texttt{cc8f48a7}, built with ZeroMQ \\
+Radio link & ZeroMQ over loopback, 23.04\,MHz base rate \\
+Cell & EARFCN 3350, 50 PRB, MCC/MNC 001/01, TAC 7 \\
+USIM & soft USIM, Milenage, synthetic IMSI, K, OPc \\
+NAS security & EIA1 integrity, EEA0 (null) ciphering \\
+Captures & S1AP (eNodeB), NAS (UE), EPC \\
+UE logging & NAS at debug, RRC at info \\
+Isolation & rootless user + network namespace \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{ccccc}
+\fbox{\makecell{srsUE\\NAS, RRC}} & $\overset{\text{ZeroMQ}}{\longleftrightarrow}$ &
+\fbox{\makecell{srsENB}} & $\overset{\text{S1AP/SCTP}}{\longleftrightarrow}$ &
+\fbox{\makecell{srsEPC\\MME, HSS}} \\[2pt]
+\makecell{\scriptsize UE NAS pcap\\\scriptsize UE log} & &
+\makecell{\scriptsize S1AP pcap} & & \makecell{\scriptsize EPC log}
+\end{tabular}
+\caption{Testbed and observation points. All three processes share one
+rootless network namespace on a single host.}
+\label{fig:arch}
+\end{figure}
+
+\paragraph{Runner.} A shell runner re-executes itself inside an unprivileged
+user and network namespace, so the S/P-GW can create its TUN interface
+without changing the host. It starts EPC, then eNodeB (waiting for S1 setup),
+then UE; waits for the UE to report a successful attach; holds the session so
+post-attach downlink NAS is exchanged; and stops the stack UE first to avoid
+an S1 shutdown race. Each run is archived with its configuration snapshots,
+logs, captures and SHA-256 hashes. srsUE persists its NAS security context to
+a file between runs, so by default the runner moves any stored context aside
+to force a fresh IMSI attach, and it redacts $K_{ASME}$ from the archived copy.
+
+\paragraph{Instrumentation.} We patch \texttt{nas::write\_pdu} in srsUE to log
+a tagged record at four points: \emph{delivered} (with security header type,
+whether a context exists, the receive COUNT on entry and length);
+\emph{integrity\_ok} (receive COUNT before and after the check); \emph{parsed}
+(message type); and \emph{dropped} with a reason (integrity failure, bad
+security header, or plaintext not allowed). The patch adds logging only; it
+does not alter which messages are accepted. A run's test identifier is
+passed through the environment so that every record can be attributed.
+
+\paragraph{Duplication.} The duplicate and cross-session messages were
+produced by a locally modified srsEPC that re-sends a recorded NAS payload in
+a further S1AP downlink message. Duplication is disabled by default and
+controlled only by that build and its environment.
+
+\paragraph{Threat model.} The conditions correspond to an attacker who can
+re-send downlink NAS bytes previously sent to the UE, but who does not know
+the subscriber key or the NAS keys and cannot compute a valid MAC for new
+content. We model the re-sent message at the MME so that it reaches the UE
+through the normal S1AP and RRC path; we do not model how an attacker would
+inject it over the air.
+
+\paragraph{Analysis.} A Python tool runs TShark on the S1AP capture and exports,
+for each EMM and ESM message, the frame number, capture-relative time,
+direction (from the S1AP procedure), message name and type code. A second
+script draws the logical sequence.
+
+\section{Methodology}
+We compare four conditions (Table~\ref{tab:conditions}). Before them, a set
+of baseline runs checked that the stack attaches, that a fresh attach and an
+attach reusing a stored context both work, that one downlink message
+traverses delivery, integrity and dispatch, and that teardown sends a Detach
+Request.
+
+\begin{table}[t]
+\centering\small
+\caption{Experimental conditions.}
+\label{tab:conditions}
+\begin{tabular}{lll}
+\toprule
+Test & Security state & Message duplicated \\
+\midrule
+T0 & full attach & none (control) \\
+T1 & before security & Authentication Request \\
+T2 & after security, same ctx. & EMM Information \\
+T3 & after security, new ctx. & \makecell[l]{EMM Information\\from session A} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table*}[t]
+\centering\small
+\caption{Observations per condition, one representative run each. ``Delivered''
+and ``Integrity'' come from the UE's instrumentation records; ``Handler'' from
+the handler's log record or the UE's response; ``State / response'' separates
+EMM registration state from NAS COUNT updates and outgoing responses.}
+\label{tab:results}
+\begin{tabular}{lcccccl}
+\toprule
+Test & Same bytes on S1AP & Delivered & Integrity & Handler & State / response & Outcome \\
+\midrule
+T0 & --- & yes & pass & yes (once) & normal attach & accepted \\
+T1 & \makecell{yes, frames 4 and 6} & yes ($\times$2) & n/a (plaintext) & yes ($\times$2) & \makecell{two Auth. Responses\\(frames 5 and 7)} & accepted \\
+T2 & \makecell{yes, 51 bytes,\\frames 12 and 13} & yes ($\times$2) & pass ($\times$2) & yes ($\times$2) & \makecell{rx COUNT 3$\to$2 at gate;\\no EMM change observed} & accepted twice \\
+T3 & \makecell{yes, session B frame 13\\= session A frame 12} & yes & fail & no & none & dropped \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\paragraph{Evidence criteria.} For each condition we ask four questions and
+answer each from a specific source. \emph{Same bytes?} Compare the encoded NAS
+payloads in the S1AP frames. \emph{Received and verified?} Check the UE's
+delivery and integrity records. \emph{Processed?} Check for the handler's log
+record or an outbound response. \emph{State changed?} Distinguish changes in
+EMM registration state from NAS COUNT updates and outgoing responses, which
+are not state changes in the registration sense.
+
+\section{Results}
+
+\subsection{Normal attach}
+Fig.~\ref{fig:attach} shows the normal attach decoded from the eNodeB's S1AP
+capture. The UE sent an Attach Request with an embedded PDN Connectivity
+Request; the MME requested its identity, authenticated it and activated
+security; and the Attach Accept, carrying the default bearer activation,
+arrived 62\,ms after the Attach Request. The UE sent Attach Complete at
+309\,ms and received an EMM Information immediately afterwards. The UE
+obtained IP address 172.16.0.2. With instrumentation (T0), the UE logged the
+protected Attach Accept and EMM Information passing the integrity gate and
+processed one EMM Information.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{\res/normal_attach_sequence.png}
+\caption{Normal attach as decoded from the S1AP capture. Blue: uplink; green:
+downlink; shaded bands group NAS procedures. Left: time in ms from the Attach
+Request; right: S1AP frame number. Messages sharing a frame are an EMM
+message with an embedded ESM message.}
+\label{fig:attach}
+\end{figure}
+
+\subsection{Duplicate before security (T1)}
+Frames 4 and 6 of the S1AP capture held identical plaintext Authentication
+Requests, and the UE answered each, in frames 5 and 7. This is the expected
+behaviour: before a security context exists there is nothing to verify, and
+TS~24.301 lets a UE process a plaintext Authentication Request. T1 only
+confirms that duplicates reach the UE.
+
+\subsection{Duplicate within one context (T2)}
+S1AP frames 12 and 13 held identical 51-byte integrity-protected EMM
+Information payloads (security header type 2, message type 0x61). Both
+appeared in the UE's NAS capture as frames 8 and 9; both produced a
+\emph{delivered} and an \emph{integrity\_ok} record; and the EMM Information
+handler logged twice. The duplicate's integrity record showed the receive
+COUNT moving from 3 to 2.
+
+\paragraph{Root cause in the source.} In the protected path, \texttt{nas::write\_pdu} calls
+\texttt{nas\_base::integrity\_check} before dispatch. That function estimates
+the receive COUNT by keeping the stored overflow bits and substituting the
+received sequence number,
+\[
+  \mathit{count\_est} = (\mathit{rx\_count} \mathbin{\&} \texttt{0x00FFFF00}) \mid \mathit{SQN},
+\]
+computes the expected MAC with $\mathit{count\_est}$ and compares it with the
+received MAC. If they match, it sets $\mathit{rx\_count} \leftarrow
+\mathit{count\_est}$ whenever the two differ, including when
+$\mathit{count\_est}$ is smaller. Nothing compares $\mathit{count\_est}$ with
+COUNT values already accepted. Message handlers, including
+\texttt{parse\_emm\_information}, then increment $\mathit{rx\_count}$.
+Fig.~\ref{lst:check} shows the relevant lines.
+
+\begin{figure}[t]
+\centering
+\begin{minipage}{0.97\columnwidth}
+\scriptsize
+\begin{verbatim}
+// srsue/src/stack/upper/nas_base.cc @ cc8f48a7 (excerpt)
+bool nas_base::integrity_check(byte_buffer_t* pdu)
+{
+  ...
+  uint32_t count_est = (ctxt_base.rx_count & 0x00FFFF00u)
+                       | pdu->msg[seq_offset];
+  integrity_generate(&ctxt_base.k_nas_int[16], count_est,
+                     SECURITY_DIRECTION_DOWNLINK,
+                     &pdu->msg[seq_offset],
+                     pdu->N_bytes - seq_offset, &exp_mac[0]);
+  for (int i = 0; i < 4; i++)
+    if (exp_mac[i] != mac[i])
+      return false;              // MAC mismatch
+  // Updated local count (according to
+  // TS 24.301 Sec. 4.4.3.3)
+  if (count_est != ctxt_base.rx_count)
+    ctxt_base.rx_count = count_est;  // may move backwards
+  return true;
+}
+
+// srsue/src/stack/upper/nas.cc, after dispatch
+void nas::parse_emm_information(...)
+{ ...; ctxt_base.rx_count++; }
+\end{verbatim}
+\end{minipage}
+\caption{The receive-COUNT logic in srsUE, abridged (logging and size checks
+removed; comments marked ``may move backwards'' and ``MAC mismatch'' are
+ours). The same code is on master at \texttt{9d2aac7d}. Excerpt from srsRAN~4G,
+\copyright{}~Software Radio Systems Limited, AGPL-3.0-or-later.}
+\label{lst:check}
+\end{figure}
+
+The source comment cites TS~24.301 \S4.4.3.3, which does require the
+receiver to replace its stored COUNT with the estimated one after a
+successful check~\cite{ts24301}. The code implements that step but not the
+two rules around it. \S4.4.3.1 requires the receiver to increment the
+overflow counter when the estimated sequence number wraps around, and its
+NOTE~0 states that, when estimating a COUNT, the receiver must ensure each
+value is accepted at most once as in \S4.4.3.2. The same subclause defines
+the stored downlink COUNT as the \emph{largest} COUNT used in a successfully
+checked message. srsUE keeps the stored overflow bits as they are, so a
+lower sequence number produces a lower COUNT rather than a wrapped one, and
+nothing refuses a COUNT already accepted.
+
+\begin{table}[t]
+\centering\small
+\caption{Receive COUNT around the integrity check. T2 values come from the
+UE's instrumentation records and the code in Fig.~\ref{lst:check}; for
+T3 the UE logged equal estimated and received counts before the MAC
+failure.}
+\label{tab:count}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lccccc}
+\toprule
+Message & SQN & \makecell{\textit{count\_est}} & MAC & \makecell{rx\_count\\after check} & \makecell{rx\_count\\after handler} \\
+\midrule
+T2 original  & 2 & 2 & pass & 2 & 3 \\
+T2 duplicate & 2 & 2 & pass & \textbf{2} (was 3) & 3 \\
+T3 injected  & --- & = SQN & fail & unchanged & --- (dropped) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+This matches the T2 log (Table~\ref{tab:count}). The original EMM Information carried
+$\mathit{SQN}=2$; it was verified with COUNT~2 and the handler advanced
+$\mathit{rx\_count}$ to~3. The duplicate carries the same $\mathit{SQN}=2$,
+so $\mathit{count\_est}=2$, the MAC computed with COUNT~2 matches, and
+$\mathit{rx\_count}$ is set from 3 back to 2 before the handler runs again
+and returns it to~3. The 3$\to$2 transition is therefore the integrity
+event, not the final counter of the run. We inspected, but did not build or
+run, the srsRAN~4G \texttt{master} branch as of 2~December~2026 (commit
+\texttt{9d2aac7d}~\cite{srsmaster}); its estimate-and-overwrite logic is
+unchanged. Because the testbed uses EIA1, the replay requirement applies;
+TS~24.301 exempts only EIA0~\cite{ts24301}.
+
+\paragraph{Relation to a prior report.} An open srsRAN issue filed on
+17~November~2026~\cite{srsissue1580} reports the same root cause for srsUE's
+5G NAS in standalone mode, including a receive COUNT rolling back from 3 to
+2. Both the 4G class \texttt{nas} and the 5G class \texttt{nas\_5g} inherit
+\texttt{nas\_base} and call the same \texttt{integrity\_check}, so this is one
+flaw that affects both stacks. Our T2 result confirms it independently on
+the 4G EPS path, with S1AP-level evidence that the repeated bytes were
+identical; T3 adds that a protected message from another context is still
+rejected.
+
+We saw no change in EMM registration state. EMM Information only carries
+network names and time, so handling it twice does no harm by itself. The
+problem is that the duplicate was not rejected. Other integrity-protected
+downlink messages go through the same check, but we did not test them.
+
+\subsection{Duplicate across contexts (T3)}
+In session A we captured the 51-byte protected EMM Information (T3a). In a
+fresh session B, with new authentication and therefore new NAS keys, S1AP
+frame 13 carried exactly those bytes, differing from session B's own frame~12
+(T3b). The UE logged one successful local EMM Information, then a
+\emph{delivered} record for the injected message followed by an integrity
+failure and a drop before dispatch. The UE's log shows equal candidate and
+received counts in the MAC comparison, so the failure is consistent with the
+different key rather than a COUNT mismatch.
+
+\section{Discussion and Limitations}\label{sec:limits}
+\textbf{Replay protection versus integrity.} T2 and T3 together show what the
+integrity check does and does not do in this build. It rejects a message made
+under another key, but it accepts a message made under the current key a
+second time, and it lets the receive COUNT move backwards. TS~24.301
+\S4.4.3.2 requires a receiver to accept each NAS COUNT value at most
+once~\cite{ts24301}, which suggests a candidate fix: after a successful MAC
+check, reject the message if the estimated COUNT is not greater than the
+highest COUNT already accepted, and never move the stored COUNT backwards.
+This candidate is untested; we have not checked its interaction with COUNT
+wrap-around or with message loss.
+
+\textbf{Message coverage.} We repeated only EMM Information, which changes no
+registration state. We did not test whether a repeated protected message
+that does change state, such as a GUTI Reallocation Command or a
+network-initiated Detach Request, is also processed twice.
+
+\textbf{Evidence.} One representative run per condition, one build, null
+ciphering, a simulated radio, and no measurement of timing sensitivity.
+Integrity outcomes are taken from the UE's own log; we did not recompute the
+MAC or verify the keys independently. A base-commit string cannot tell an
+instrumented binary from a stock one, so we recorded which source each run
+used. The Fedora build needed \texttt{-Wno-error=stringop-overflow} to
+downgrade a GCC diagnostic, which we did not investigate.
+
+\textbf{Reproducibility gap.} The released repository contains the testbed
+configuration, runner, UE instrumentation patch, analysis tools and the
+normal-attach results. The modified srsEPC used to produce the duplicates is
+not yet released, and raw captures and logs stay private because they contain
+subscriber material; SHA-256 hashes in each run's metadata identify them.
+
+\textbf{Ethics.} Everything ran on one host with simulated radio and
+synthetic credentials; nothing was transmitted over the air, and no
+commercial network or device was involved.
+
+\section{Related Work}
+LTEInspector~\cite{hussain2018} combines a symbolic model checker and a
+cryptographic protocol verifier to find attacks on LTE attach, detach and
+paging, and validates them on a testbed; our experiment follows the same
+pattern of checking a protocol property against a real implementation, on a
+much smaller scale. Shaik et al.~\cite{shaik2016} demonstrate location leaks
+and denial of service against LTE devices with low-cost equipment. Kim et
+al.~\cite{kim2019} dynamically test the LTE control plane of commercial
+networks and devices, including how they handle invalid and unprotected
+control-plane messages, and DoLTEst~\cite{park2022} systematically generates
+downlink negative test cases for LTE devices, including messages with invalid
+security headers. Rupprecht et al.~\cite{rupprecht2019}
+show that the lack of user-plane integrity protection in LTE enables
+redirection attacks at layer two. Closest to our work, srsRAN issue
+\#1580~\cite{srsissue1580} reports the same replay flaw for srsUE's 5G NAS;
+other recent issues report NAS integrity and freshness problems in srsUE as
+well. Our work is narrower than the papers above (one implementation, one
+property) and complements the issue with a 4G EPS experiment that separates
+delivery, verification, dispatch and state change.
+
+\section{Conclusion}
+srsUE rejected a protected NAS message from another security context but
+accepted and processed an exact copy of a protected message from the current
+context, and its receive COUNT moved backwards. The cause is that
+\texttt{integrity\_check} stores the estimated COUNT without checking that it
+is new. This confirms, on the 4G EPS path, a flaw already reported for the 5G
+NAS~\cite{srsissue1580}, and by source inspection the current master branch
+has the same code. Next we plan to test a fix, add our 4G evidence to the
+upstream report, repeat the runs with
+ciphering enabled, try protected messages that change registration state,
+and release the EPC duplication patch.
+
+\paragraph{Acknowledgment of AI use.} We used a generative AI assistant
+(Claude, Anthropic) to help draft and edit the text and to help read the
+srsRAN source. The authors checked every claim against the code, logs and
+captures and take full responsibility for the content.
+
+\paragraph{Reproducibility.} Testbed configuration, runner, UE
+instrumentation, analysis and normal-attach results:
+\url{https://github.com/saadkabiruddin/NASReplayLab}.
+
+\begin{thebibliography}{99}\footnotesize
+\setlength{\itemsep}{1pt}
+\bibitem{hussain2018} S.~R. Hussain, O.~Chowdhury, S.~Mehnaz, and E.~Bertino,
+  ``LTEInspector: A systematic approach for adversarial testing of 4G LTE,''
+  in \emph{Proc. NDSS}, 2018.
+\bibitem{shaik2016} A.~Shaik, R.~Borgaonkar, N.~Asokan, V.~Niemi, and
+  J.-P. Seifert, ``Practical attacks against privacy and availability in 4G/LTE
+  mobile communication systems,'' in \emph{Proc. NDSS}, 2016.
+\bibitem{kim2019} H.~Kim, J.~Lee, E.~Lee, and Y.~Kim, ``Touching the
+  untouchables: Dynamic security analysis of the LTE control plane,'' in
+  \emph{Proc. IEEE Symposium on Security and Privacy}, 2019.
+\bibitem{park2022} C.~Park, S.~Bae, B.~Oh, J.~Lee, E.~Lee, I.~Yun, and
+  Y.~Kim, ``DoLTEst: In-depth downlink negative testing framework for LTE
+  devices,'' in \emph{Proc. USENIX Security Symposium}, 2022.
+\bibitem{ts24301} 3GPP, ``Non-Access-Stratum (NAS) protocol for Evolved Packet
+  System (EPS); Stage 3,'' TS~24.301, V19.8.0 (Release 19), Sep. 2026.
+\bibitem{ts33401} 3GPP, ``3GPP System Architecture Evolution (SAE); Security
+  architecture,'' TS~33.401, V19.2.0 (Release 19), Jan. 2026.
+\bibitem{gomez2016} I.~Gomez-Miguelez, A.~Garcia-Saavedra, P.~D. Sutton,
+  P.~Serrano, C.~Cano, and D.~J. Leith, ``srsLTE: An open-source platform for
+  LTE evolution and experimentation,'' in \emph{Proc. ACM WiNTECH}, 2016.
+\bibitem{rupprecht2019} D.~Rupprecht, K.~Kohls, T.~Holz, and C.~P\"opper,
+  ``Breaking LTE on layer two,'' in \emph{Proc. IEEE Symposium on Security and
+  Privacy}, 2019.
+\bibitem{srspinned} srsRAN~4G, commit \texttt{cc8f48a7}, Nov.~2026,
+  \url{https://github.com/srsran/srsRAN_4G/tree/cc8f48a7}.
+\bibitem{srsmaster} srsRAN~4G, master, commit \texttt{9d2aac7d}, Dec.~2026,
+  \url{https://github.com/srsran/srsRAN_4G/tree/9d2aac7d}.
+\bibitem{srsissue1580} srsRAN~4G issue \#1580, ``[srsUE][NAS 5G] Replayed
+  downlink NAS messages pass integrity check and roll back RX\_COUNT,''
+  Nov.~2026, \url{https://github.com/srsran/srsRAN_4G/issues/1580}.
+\end{thebibliography}
+
+\end{document}
